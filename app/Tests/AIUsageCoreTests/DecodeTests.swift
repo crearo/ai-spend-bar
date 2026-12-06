@@ -138,4 +138,133 @@ final class DecodeTests: XCTestCase {
             XCTAssertNil(CodexPricing.parseRate(bad), bad)
         }
     }
+
+    func testRemoteHostValidation() {
+        XCTAssertEqual(RemoteHost.validated("work-mac"), "work-mac")
+        XCTAssertEqual(RemoteHost.validated("devbox_1"), "devbox_1")
+        XCTAssertEqual(RemoteHost.validated("100.64.0.2"), "100.64.0.2")
+        XCTAssertEqual(RemoteHost.validated("rish@mac-mini.local"), "rish@mac-mini.local")
+        XCTAssertEqual(RemoteHost.validated("  ubuntu@192.168.1.50  "), "ubuntu@192.168.1.50")
+
+        let invalid = [
+            "", "   ", "-oProxyCommand=id", "user@-host", "-user@host",
+            "host;rm -rf /", "host name", "user@host:22", "host\nid", "$(whoami)",
+            String(repeating: "a", count: 254),
+        ]
+        for bad in invalid {
+            XCTAssertNil(RemoteHost.validated(bad), bad)
+        }
+    }
+
+    func testRemoteHostCacheFilename() {
+        let a = RemoteHost.cacheFilename(for: "a@b")
+        let b = RemoteHost.cacheFilename(for: "a_b")
+        let dot = RemoteHost.cacheFilename(for: "...host")
+        for f in [a, b, dot] {
+            XCTAssertTrue(f.hasPrefix("ssh-"))
+            XCTAssertTrue(f.hasSuffix(".json"))
+            XCTAssertFalse(f.contains("/"))
+            XCTAssertFalse(f.contains("@"))
+            XCTAssertFalse(f.contains(" "))
+            XCTAssertFalse(f.hasPrefix("."))
+        }
+        XCTAssertEqual(a, RemoteHost.cacheFilename(for: "a@b"))
+        XCTAssertNotEqual(a, b)
+    }
+
+    func testUsageMerge() {
+        let m1 = ["2026-12-01": ["claude": 10.5, "codex": 2.0], "2026-12-02": ["claude": 5.0]]
+        let m2 = ["2026-12-01": ["claude": 4.5, "gemini": 1.25], "2026-12-03": ["gemini": 3.0]]
+        let merged = UsageMerge.merge([[:], m1, m2])
+        XCTAssertEqual(merged["2026-12-01"]?["claude"] ?? 0, 15.0, accuracy: 1e-9)
+        XCTAssertEqual(merged["2026-12-01"]?["codex"] ?? 0, 2.0, accuracy: 1e-9)
+        XCTAssertEqual(merged["2026-12-01"]?["gemini"] ?? 0, 1.25, accuracy: 1e-9)
+        XCTAssertEqual(merged["2026-12-02"]?["claude"] ?? 0, 5.0, accuracy: 1e-9)
+        XCTAssertEqual(merged["2026-12-03"]?["gemini"] ?? 0, 3.0, accuracy: 1e-9)
+        XCTAssertEqual(UsageMerge.merge([]), [:])
+    }
+
+    func testExtractJSONAndDecodeWithBanner() throws {
+        let payload = #"{"daily":[{"period":"2026-12-06","totalCost":7.5,"metadata":{"agents":["gemini"]}}]}"#
+        let normal = try UsageReport.decode(Data(payload.utf8))
+        XCTAssertEqual(normal.costsByDay["2026-12-06"]?["gemini"], 7.5)
+
+        let withBanner = "Welcome to Ubuntu 24.04\r\nLast login: Sun Dec 6 {not json}\n" + payload + "\n"
+        let decoded = try UsageReport.decode(Data(withBanner.utf8))
+        XCTAssertEqual(decoded.costsByDay["2026-12-06"]?["gemini"], 7.5)
+
+        let rawNormal = Data(("  \n" + payload).utf8)
+        XCTAssertEqual(SSHCommand.extractJSON(rawNormal), rawNormal)
+    }
+
+    func testSSHCommandBuilder() throws {
+        XCTAssertNil(SSHCommand.remoteCCUsageCommand(since: "2026-11-01", until: "20261206", timezone: "UTC"))
+        XCTAssertNil(SSHCommand.remoteCCUsageCommand(since: "20261101", until: "bad", timezone: "UTC"))
+
+        let withTZ = try XCTUnwrap(SSHCommand.remoteCCUsageCommand(since: "20261101", until: "20261206", timezone: "Asia/Kolkata"))
+        XCTAssertTrue(withTZ.hasPrefix("sh -c '"))
+        XCTAssertTrue(withTZ.hasSuffix("'"))
+        XCTAssertTrue(withTZ.contains("--timezone Asia/Kolkata"))
+        XCTAssertTrue(withTZ.contains("--since 20261101 --until 20261206"))
+
+        let inner = String(withTZ.dropFirst("sh -c '".count).dropLast())
+        XCTAssertFalse(inner.contains("'"))
+
+        let shCheck = Process()
+        shCheck.executableURL = URL(fileURLWithPath: "/bin/sh")
+        shCheck.arguments = ["-n", "-c", inner]
+        try shCheck.run()
+        shCheck.waitUntilExit()
+        XCTAssertEqual(shCheck.terminationStatus, 0)
+
+        let probeStart = try XCTUnwrap(inner.range(of: #"p=$("$SHELL""#)).lowerBound
+        let probeEnd = try XCTUnwrap(inner.range(of: "p=${p#__AIUB_PATH__}")).upperBound
+        let probeSnippet = String(inner[probeStart..<probeEnd]) + #"; printf '%s' "$p""#
+        let mockShell = FileManager.default.temporaryDirectory.appendingPathComponent("mock-shell-\(UUID().uuidString).sh")
+        try "#!/bin/sh\nshift\nexec /bin/sh -c \"$1\"\n".write(to: mockShell, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockShell.path)
+        defer { try? FileManager.default.removeItem(at: mockShell) }
+
+        let probeProc = Process()
+        probeProc.executableURL = URL(fileURLWithPath: "/bin/sh")
+        probeProc.arguments = ["-c", probeSnippet]
+        probeProc.environment = ["SHELL": mockShell.path, "PATH": "/custom/bin:/usr/bin:/bin"]
+        let probeOut = Pipe()
+        probeProc.standardOutput = probeOut
+        try probeProc.run()
+        probeProc.waitUntilExit()
+        XCTAssertEqual(probeProc.terminationStatus, 0)
+        let probedPath = String(data: probeOut.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)
+        XCTAssertEqual(probedPath, "/custom/bin:/usr/bin:/bin")
+
+        let badTZ = try XCTUnwrap(SSHCommand.remoteCCUsageCommand(since: "20261101", until: "20261206", timezone: "UTC;id"))
+        XCTAssertFalse(badTZ.contains("--timezone"))
+
+        let argsNoCtrl = SSHCommand.sshArgs(host: "work-mac", remoteCommand: withTZ)
+        XCTAssertTrue(argsNoCtrl.contains("BatchMode=yes"))
+        XCTAssertTrue(argsNoCtrl.contains("ConnectTimeout=8"))
+        XCTAssertTrue(argsNoCtrl.contains("-T"))
+        XCTAssertEqual(Array(argsNoCtrl.suffix(3)), ["--", "work-mac", withTZ])
+        XCTAssertFalse(argsNoCtrl.contains("ControlMaster=auto"))
+
+        let argsCtrl = SSHCommand.sshArgs(host: "work-mac", remoteCommand: withTZ, controlPath: "/tmp/aiub-1/%C")
+        XCTAssertTrue(argsCtrl.contains("ControlMaster=auto"))
+        XCTAssertTrue(argsCtrl.contains("ControlPath=/tmp/aiub-1/%C"))
+    }
+
+    func testSSHErrorSummary() {
+        XCTAssertEqual(SSHCommand.errorSummary("user@host: Permission denied (publickey).", exitCode: 255),
+                       "SSH authentication failed (check SSH keys)")
+        XCTAssertEqual(SSHCommand.errorSummary("Host key verification failed.\r\n", exitCode: 255),
+                       "Host key not trusted (run ssh once in Terminal)")
+        XCTAssertEqual(SSHCommand.errorSummary("ssh: Could not resolve hostname box: nodename", exitCode: 255),
+                       "Could not resolve hostname")
+        XCTAssertEqual(SSHCommand.errorSummary("ssh: connect to host x port 22: Connection refused", exitCode: 255),
+                       "Connection refused")
+        XCTAssertEqual(SSHCommand.errorSummary("ssh: connect to host x port 22: Operation timed out", exitCode: 255),
+                       "Connection timed out")
+        XCTAssertEqual(SSHCommand.errorSummary("ccusage/npx not found on remote PATH\n", exitCode: 127),
+                       "Node.js / ccusage not found on remote host")
+        XCTAssertEqual(SSHCommand.errorSummary("", exitCode: 255), "exit 255")
+    }
 }

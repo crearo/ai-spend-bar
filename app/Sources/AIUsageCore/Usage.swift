@@ -28,7 +28,7 @@ public struct UsageReport: Decodable, Sendable {
     }
 
     public static func decode(_ data: Data) throws -> UsageReport {
-        try JSONDecoder().decode(UsageReport.self, from: data)
+        try JSONDecoder().decode(UsageReport.self, from: SSHCommand.extractJSON(data))
     }
 
     /// Cost per tool per day: ["2026-11-14": ["claude": 52.4, ...]].
@@ -227,5 +227,165 @@ public enum Version {
             if x != y { return x > y }
         }
         return false
+    }
+}
+
+public struct RemoteHost: Codable, Equatable, Identifiable, Sendable {
+    public var host: String
+    public var enabled: Bool
+    public var id: String { host }
+
+    public init(host: String, enabled: Bool = true) {
+        self.host = host
+        self.enabled = enabled
+    }
+
+    /// Validates an SSH host alias or `user@host` spec without allowing options or shell metacharacters.
+    public static func validated(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 253, !trimmed.hasPrefix("-") else { return nil }
+        let pattern = #"\A([A-Za-z0-9][A-Za-z0-9._-]*@)?[A-Za-z0-9][A-Za-z0-9._-]*\z"#
+        guard trimmed.range(of: pattern, options: .regularExpression) != nil else { return nil }
+        return trimmed
+    }
+
+    /// Deterministic, filesystem-safe, collision-resistant cache filename for a host spec.
+    public static func cacheFilename(for host: String) -> String {
+        let mapped = String(host.map { ch -> Character in
+            (ch.isASCII && (ch.isLetter || ch.isNumber || ch == "." || ch == "_" || ch == "-")) ? ch : "_"
+        })
+        let noLeadingDots = String(mapped.drop { $0 == "." })
+        let prefix = noLeadingDots.isEmpty ? "host" : String(noLeadingDots.prefix(40))
+        return "ssh-\(prefix)-\(fnv1a64Hex(host)).json"
+    }
+
+    private static func fnv1a64Hex(_ s: String) -> String {
+        var hash: UInt64 = 0xcbf29ce484222325
+        for byte in s.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 0x100000001b3
+        }
+        let hex = String(hash, radix: 16, uppercase: false)
+        return String(repeating: "0", count: max(0, 16 - hex.count)) + hex
+    }
+}
+
+public enum UsageMerge {
+    /// Sums `day -> tool -> USD` maps across multiple machines.
+    public static func merge(_ sources: [[String: [String: Double]]]) -> [String: [String: Double]] {
+        var out: [String: [String: Double]] = [:]
+        for source in sources {
+            for (day, tools) in source where !day.isEmpty {
+                out[day, default: [:]].merge(tools, uniquingKeysWith: +)
+            }
+        }
+        return out
+    }
+}
+
+public enum SSHCommand {
+    /// Strips leading MOTD/banner lines before the JSON payload so SSH banners don't break decoding.
+    public static func extractJSON(_ data: Data) -> Data {
+        let ws: Set<UInt8> = [0x20, 0x09, 0x0D, 0x0A]
+        if let first = data.first(where: { !ws.contains($0) }),
+           first == UInt8(ascii: "{") || first == UInt8(ascii: "[") {
+            return data
+        }
+        let openBrace = UInt8(ascii: "{")
+        let newline = UInt8(ascii: "\n")
+        for i in data.indices where data[i] == openBrace {
+            if i == data.startIndex || data[data.index(before: i)] == newline {
+                return Data(data[i...])
+            }
+        }
+        return data
+    }
+
+    public static func validatedTimezone(_ tz: String) -> String? {
+        guard !tz.hasPrefix("-"),
+              tz.range(of: #"\A[A-Za-z0-9_/+.-]{1,64}\z"#, options: .regularExpression) != nil
+        else { return nil }
+        return tz
+    }
+
+    public static func validatedDate(_ yyyymmdd: String) -> String? {
+        yyyymmdd.range(of: #"\A[0-9]{8}\z"#, options: .regularExpression) != nil ? yyyymmdd : nil
+    }
+
+    /// Builds a POSIX `sh -c '...'` command with zero embedded single quotes so it runs across sh/bash/zsh/fish.
+    public static func remoteCCUsageCommand(since: String, until: String, timezone: String?) -> String? {
+        guard let s = validatedDate(since), let u = validatedDate(until) else { return nil }
+        let tzFlag = timezone.flatMap(validatedTimezone).map { " --timezone \($0)" } ?? ""
+        let flags = "daily --json --by-agent --since \(s) --until \(u)\(tzFlag)"
+        let commonPaths = [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "$HOME/.volta/bin",
+            "$HOME/.fnm/current/bin",
+            "$HOME/.bun/bin",
+            "$HOME/.local/bin",
+            "$HOME/.npm-global/bin",
+            "$HOME/.asdf/shims",
+            "$HOME/.mise/shims",
+        ].joined(separator: ":")
+
+        let body = [
+            #"PATH="\#(commonPaths):$PATH""#,
+            #"for nb in "$HOME"/.nvm/versions/node/*/bin; do [ -d "$nb" ] && PATH="$nb:$PATH"; done"#,
+            #"if ! command -v npx >/dev/null 2>&1 && ! command -v bunx >/dev/null 2>&1 && ! command -v ccusage >/dev/null 2>&1 && [ -x "${SHELL:-}" ]; then p=$("$SHELL" -ilc "printf \"__AIUB_PATH__%s\\n\" \"\$PATH\"" 2>/dev/null | grep "^__AIUB_PATH__" | tail -n 1); p=${p#__AIUB_PATH__}; [ -n "$p" ] && PATH="$p:$PATH"; fi"#,
+            #"if [ -z "${CLAUDE_CONFIG_DIR:-}" ]; then cd_dirs=""; for d in "$HOME"/.claude*; do [ -d "$d" ] || continue; if [ -d "$d/projects" ] || [ -f "$d/settings.json" ]; then cd_dirs="${cd_dirs:+$cd_dirs,}$d"; fi; done; [ -n "$cd_dirs" ] && export CLAUDE_CONFIG_DIR="$cd_dirs"; fi"#,
+            "export PATH",
+            "if command -v npx >/dev/null 2>&1; then exec npx --yes ccusage@latest \(flags); elif command -v bunx >/dev/null 2>&1; then exec bunx ccusage@latest \(flags); elif command -v ccusage >/dev/null 2>&1; then exec ccusage \(flags); else echo \"ccusage/npx not found on remote PATH\" >&2; exit 127; fi",
+        ].joined(separator: "; ")
+
+        return "sh -c '\(body)'"
+    }
+
+    public static func sshArgs(host: String, remoteCommand: String, controlPath: String? = nil) -> [String] {
+        var args = [
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=8",
+            "-o", "ServerAliveInterval=5",
+            "-o", "ServerAliveCountMax=2",
+            "-o", "LogLevel=ERROR",
+            "-T",
+        ]
+        if let controlPath {
+            args += [
+                "-o", "ControlMaster=auto",
+                "-o", "ControlPersist=10m",
+                "-o", "ControlPath=\(controlPath)",
+            ]
+        }
+        args += ["--", host, remoteCommand]
+        return args
+    }
+
+    public static func errorSummary(_ stderr: String, exitCode: Int32) -> String {
+        if stderr.contains("Permission denied") {
+            return "SSH authentication failed (check SSH keys)"
+        }
+        if stderr.contains("Host key verification failed") {
+            return "Host key not trusted (run ssh once in Terminal)"
+        }
+        if stderr.contains("Could not resolve hostname") {
+            return "Could not resolve hostname"
+        }
+        if stderr.contains("Connection refused") {
+            return "Connection refused"
+        }
+        if stderr.contains("Connection timed out") || stderr.contains("Operation timed out") {
+            return "Connection timed out"
+        }
+        if stderr.contains("No route to host") || stderr.contains("Network is unreachable") {
+            return "Host unreachable"
+        }
+        if stderr.contains("ccusage/npx not found") {
+            return "Node.js / ccusage not found on remote host"
+        }
+        if let summary = NPMError.summary(stderr), !summary.isEmpty {
+            return summary
+        }
+        return "exit \(exitCode)"
     }
 }

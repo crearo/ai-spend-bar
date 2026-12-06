@@ -8,6 +8,8 @@ struct PanelView: View {
     @State private var selectedDay: String?
     @State private var showSettings = false
     @State private var rateText = ""
+    @State private var newHostText = ""
+    @State private var newHostError: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -63,6 +65,23 @@ struct PanelView: View {
                 Text("Using ccusage \(v) because the latest version failed.")
                     .font(.caption2).foregroundStyle(.secondary).lineLimit(2)
             }
+            if !model.offlineRemoteHosts.isEmpty {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(model.offlineRemoteHosts, id: \.host) { item in
+                        Group {
+                            if let t = item.lastUpdated {
+                                TimelineView(.periodic(from: .now, by: 5)) { ctx in
+                                    Text("\(item.host) offline (cached \(ago(t, ctx.date)))")
+                                }
+                            } else {
+                                Text("\(item.host): \(item.error)")
+                            }
+                        }
+                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                        .help(item.error)
+                    }
+                }
+            }
 
             Divider()
             footer
@@ -74,6 +93,8 @@ struct PanelView: View {
         .background(PanelWindow(onClose: {
             // Each open starts fresh: Settings collapsed, no old update-check result.
             showSettings = false
+            newHostText = ""
+            newHostError = nil
             model.clearManualCheckResult()
         }))
         .onAppear { model.refreshLoginStatus() }
@@ -198,6 +219,7 @@ struct PanelView: View {
         if showSettings {
             Toggle("Install updates automatically", isOn: $model.autoUpdate)
             codexPricingSettings
+            remoteMachinesSettings
             HStack(spacing: 6) {
                 Button("Check for updates") { model.checkForUpdate(manual: true) }
                     .disabled(model.manualCheck == .checking || model.isUpdating)
@@ -217,13 +239,18 @@ struct PanelView: View {
             }
             Spacer()
             Button { showSettings.toggle() } label: { Image(systemName: "gearshape") }.help("Settings")
-            Button { model.refresh() } label: { Image(systemName: "arrow.clockwise") }
+            Button { model.refresh(forceRemote: true) } label: { Image(systemName: "arrow.clockwise") }
                 .help("Refresh now").disabled(model.isRefreshing)
             Button("Quit") { NSApp.terminate(nil) }
         }
-        // Usage comes from this Mac's local logs only; other devices aren't included.
-        Label("Data from this Mac only", systemImage: "laptopcomputer")
-            .help("Counts AI usage on this Mac only. Other computers aren't included.")
+        // Usage comes from this Mac's local logs and any enabled SSH hosts.
+        if model.enabledRemoteHosts.isEmpty {
+            Label("Data from this Mac only", systemImage: "laptopcomputer")
+                .help("Counts AI usage on this Mac only. Other computers aren't included.")
+        } else {
+            Label(model.sourceSummary, systemImage: "network")
+                .help("Counts AI usage from this Mac and: \(model.enabledRemoteHosts.map(\.host).joined(separator: ", ")).")
+        }
         }
         .font(.caption).foregroundStyle(.secondary).controlSize(.small)
     }
@@ -257,6 +284,57 @@ struct PanelView: View {
             }
             .padding(.leading, 18)
             .onAppear { if rateText.isEmpty { rateText = rateString(model.codexDollarsPerCredit) } }
+        }
+    }
+
+    @ViewBuilder private var remoteMachinesSettings: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text("Remote machines (SSH)").fontWeight(.medium).padding(.top, 4)
+            ForEach(model.remoteHosts) { item in
+                let status = model.remoteStatuses[item.host]
+                HStack(spacing: 6) {
+                    Toggle("", isOn: Binding(
+                        get: { item.enabled },
+                        set: { model.setRemoteHostEnabled(item.host, $0) }
+                    )).toggleStyle(.switch).controlSize(.mini).labelsHidden()
+                    Text(item.host).lineLimit(1).truncationMode(.middle)
+                        .foregroundStyle(item.enabled ? .primary : .secondary)
+                    Spacer(minLength: 4)
+                    if status?.isRefreshing == true {
+                        ProgressView().controlSize(.mini)
+                    } else if let err = status?.error {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).help(err)
+                    } else if status?.lastUpdated != nil {
+                        Text(money(model.remoteCost(host: item.host, range: model.range))).monospacedDigit()
+                            .foregroundStyle(item.enabled ? .primary : .secondary)
+                    }
+                    Button { model.removeRemoteHost(item.host) } label: {
+                        Image(systemName: "xmark.circle")
+                    }.buttonStyle(.plain).help("Remove host")
+                }
+            }
+            HStack(spacing: 6) {
+                TextField("user@host or ssh alias", text: $newHostText)
+                    .textFieldStyle(.roundedBorder)
+                    .onSubmit(addHost)
+                    .onChange(of: newHostText) { _ in newHostError = nil }
+                Button("Add", action: addHost)
+                    .disabled(newHostText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            if let err = newHostError {
+                Text(err).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+            }
+            Text("Uses ~/.ssh/config keys. Needs npx or ccusage on the remote host.")
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    private func addHost() {
+        if let err = model.addRemoteHost(newHostText) {
+            newHostError = err
+        } else {
+            newHostText = ""
+            newHostError = nil
         }
     }
 

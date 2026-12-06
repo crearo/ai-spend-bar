@@ -686,7 +686,7 @@ enum Shell {
             return .failure(ShellError(message: "Timed out connecting to \(validHost)", timedOut: true))
         }
         guard raw.exitCode == 0 else {
-            return .failure(ShellError(message: SSHCommand.errorSummary(raw.stderr, exitCode: raw.exitCode)))
+            return .failure(ShellError(message: SSHCommand.errorSummary(raw.stderr, exitCode: raw.exitCode, host: validHost)))
         }
         return .success(raw.data)
     }
@@ -694,18 +694,27 @@ enum Shell {
     private static func sshControlPath() -> String? {
         let fm = FileManager.default
         let tempSubdir = fm.temporaryDirectory.appendingPathComponent("s", isDirectory: true).path
-        if tempSubdir.utf8.count + 41 < 100,
+        if SSHCommand.fitsControlPath(tempSubdir),
            (try? fm.createDirectory(atPath: tempSubdir, withIntermediateDirectories: true,
                                     attributes: [.posixPermissions: 0o700])) != nil {
             return "\(tempSubdir)/%C"
         }
         let fallbackDir = "/tmp/aiub-\(getuid())"
+        guard SSHCommand.fitsControlPath(fallbackDir) else { return nil }
         try? fm.createDirectory(atPath: fallbackDir, withIntermediateDirectories: true,
                                 attributes: [.posixPermissions: 0o700])
-        guard let attrs = try? fm.attributesOfItem(atPath: fallbackDir),
+        guard var attrs = try? fm.attributesOfItem(atPath: fallbackDir),
               attrs[.type] as? FileAttributeType == .typeDirectory,
               attrs[.ownerAccountID] as? NSNumber == NSNumber(value: getuid())
         else { return nil }
+        if ((attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0) & 0o077 != 0 {
+            try? fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: fallbackDir)
+            guard let refreshed = try? fm.attributesOfItem(atPath: fallbackDir),
+                  ((refreshed[.posixPermissions] as? NSNumber)?.intValue ?? 0) & 0o077 == 0
+            else { return nil }
+            attrs = refreshed
+        }
+        _ = attrs
         return "\(fallbackDir)/%C"
     }
 

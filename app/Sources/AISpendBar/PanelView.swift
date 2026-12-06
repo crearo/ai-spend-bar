@@ -77,7 +77,11 @@ struct PanelView: View {
                                 Text("\(item.host): \(item.error)")
                             }
                         }
-                        .font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                        .font(.caption2).foregroundStyle(.secondary)
+                        .lineLimit(nil)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
                         .help(item.error)
                     }
                 }
@@ -292,25 +296,42 @@ struct PanelView: View {
             Text("Remote machines (SSH)").fontWeight(.medium).padding(.top, 4)
             ForEach(model.remoteHosts) { item in
                 let status = model.remoteStatuses[item.host]
-                HStack(spacing: 6) {
-                    Toggle("", isOn: Binding(
-                        get: { item.enabled },
-                        set: { model.setRemoteHostEnabled(item.host, $0) }
-                    )).toggleStyle(.switch).controlSize(.mini).labelsHidden()
-                    Text(item.host).lineLimit(1).truncationMode(.middle)
-                        .foregroundStyle(item.enabled ? .primary : .secondary)
-                    Spacer(minLength: 4)
-                    if status?.isRefreshing == true {
-                        ProgressView().controlSize(.mini)
-                    } else if let err = status?.error {
-                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).help(err)
-                    } else if status?.lastUpdated != nil {
-                        Text(money(model.remoteCost(host: item.host, range: model.range))).monospacedDigit()
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Toggle("", isOn: Binding(
+                            get: { item.enabled },
+                            set: { model.setRemoteHostEnabled(item.host, $0) }
+                        )).toggleStyle(.switch).controlSize(.mini).labelsHidden()
+                        Text(item.host).lineLimit(1).truncationMode(.middle)
                             .foregroundStyle(item.enabled ? .primary : .secondary)
+                        Spacer(minLength: 4)
+                        if status?.isRefreshing == true {
+                            ProgressView().controlSize(.mini)
+                        } else if let err = status?.error {
+                            Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange).help(err)
+                        } else if status?.lastUpdated != nil {
+                            Text(money(model.remoteCost(host: item.host, range: model.range))).monospacedDigit()
+                                .foregroundStyle(item.enabled ? .primary : .secondary)
+                        }
+                        if status?.error != nil && status?.isRefreshing != true {
+                            Button { model.refreshRemote(item.host) } label: {
+                                Image(systemName: "arrow.clockwise")
+                            }.buttonStyle(.plain).help("Retry")
+                        }
+                        Button { model.removeRemoteHost(item.host) } label: {
+                            Image(systemName: "xmark.circle")
+                        }.buttonStyle(.plain).help("Remove host")
                     }
-                    Button { model.removeRemoteHost(item.host) } label: {
-                        Image(systemName: "xmark.circle")
-                    }.buttonStyle(.plain).help("Remove host")
+                    if status?.isRefreshing != true, let err = status?.error {
+                        Text(err)
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                            .lineLimit(nil)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .textSelection(.enabled)
+                            .padding(.leading, 28)
+                    }
                 }
             }
             HStack(spacing: 6) {

@@ -312,6 +312,12 @@ public enum SSHCommand {
         yyyymmdd.range(of: #"\A[0-9]{8}\z"#, options: .regularExpression) != nil ? yyyymmdd : nil
     }
 
+    /// macOS Unix domain sockets (`sun_path`) are capped at 104 bytes; OpenSSH appends `/`,
+    /// a 40-char `%C` hash, a 17-char temporary bind suffix (`.XXXXXXXXXXXXXXXX`), and NUL.
+    public static func fitsControlPath(_ dir: String) -> Bool {
+        dir.utf8.count + 60 <= 104
+    }
+
     /// Builds a POSIX `sh -c '...'` command with zero embedded single quotes so it runs across sh/bash/zsh/fish.
     public static func remoteCCUsageCommand(since: String, until: String, timezone: String?) -> String? {
         guard let s = validatedDate(since), let u = validatedDate(until) else { return nil }
@@ -361,18 +367,19 @@ public enum SSHCommand {
         return args
     }
 
-    public static func errorSummary(_ stderr: String, exitCode: Int32) -> String {
+    public static func errorSummary(_ stderr: String, exitCode: Int32, host: String? = nil) -> String {
+        let target = host ?? "<host>"
         if stderr.contains("Permission denied") {
-            return "SSH authentication failed (check SSH keys)"
+            return "SSH key not set up — run `ssh-copy-id \(target)` in Terminal"
         }
         if stderr.contains("Host key verification failed") {
-            return "Host key not trusted (run ssh once in Terminal)"
+            return "Host not trusted yet — run `ssh \(target)` once in Terminal"
         }
         if stderr.contains("Could not resolve hostname") {
             return "Could not resolve hostname"
         }
         if stderr.contains("Connection refused") {
-            return "Connection refused"
+            return "Connection refused (is SSH / Remote Login enabled?)"
         }
         if stderr.contains("Connection timed out") || stderr.contains("Operation timed out") {
             return "Connection timed out"

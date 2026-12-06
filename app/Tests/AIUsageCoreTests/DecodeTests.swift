@@ -250,17 +250,23 @@ final class DecodeTests: XCTestCase {
         let argsCtrl = SSHCommand.sshArgs(host: "work-mac", remoteCommand: withTZ, controlPath: "/tmp/aiub-1/%C")
         XCTAssertTrue(argsCtrl.contains("ControlMaster=auto"))
         XCTAssertTrue(argsCtrl.contains("ControlPath=/tmp/aiub-1/%C"))
+        XCTAssertFalse(SSHCommand.fitsControlPath("/var/folders/2v/j03prb5n6pq_kpmbl3srxjzm0000gp/T/s"))
+        XCTAssertTrue(SSHCommand.fitsControlPath("/tmp/aiub-501"))
     }
 
     func testSSHErrorSummary() {
         XCTAssertEqual(SSHCommand.errorSummary("user@host: Permission denied (publickey).", exitCode: 255),
-                       "SSH authentication failed (check SSH keys)")
+                       "SSH key not set up — run `ssh-copy-id <host>` in Terminal")
+        XCTAssertEqual(SSHCommand.errorSummary("user@host: Permission denied (publickey).", exitCode: 255, host: "aro@aros-mac-mini"),
+                       "SSH key not set up — run `ssh-copy-id aro@aros-mac-mini` in Terminal")
         XCTAssertEqual(SSHCommand.errorSummary("Host key verification failed.\r\n", exitCode: 255),
-                       "Host key not trusted (run ssh once in Terminal)")
+                       "Host not trusted yet — run `ssh <host>` once in Terminal")
+        XCTAssertEqual(SSHCommand.errorSummary("Host key verification failed.\r\n", exitCode: 255, host: "work-mac"),
+                       "Host not trusted yet — run `ssh work-mac` once in Terminal")
         XCTAssertEqual(SSHCommand.errorSummary("ssh: Could not resolve hostname box: nodename", exitCode: 255),
                        "Could not resolve hostname")
         XCTAssertEqual(SSHCommand.errorSummary("ssh: connect to host x port 22: Connection refused", exitCode: 255),
-                       "Connection refused")
+                       "Connection refused (is SSH / Remote Login enabled?)")
         XCTAssertEqual(SSHCommand.errorSummary("ssh: connect to host x port 22: Operation timed out", exitCode: 255),
                        "Connection timed out")
         XCTAssertEqual(SSHCommand.errorSummary("ccusage/npx not found on remote PATH\n", exitCode: 127),
